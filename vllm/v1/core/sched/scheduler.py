@@ -36,6 +36,9 @@ from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
+import os
+import torch
+import torch.distributed as dist
 
 logger = init_logger(__name__)
 
@@ -175,6 +178,13 @@ class Scheduler(SchedulerInterface):
             dcp_world_size=self.dcp_world_size,
         )
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
+        if os.getenv("CUSTOM_SCHEDULE") == "1":
+            self.dp_limit = self.vllm_config.parallel_config.data_parallel_size * 1024
+            #self.enable_blocking = False
+            self.release=False
+            self.block_req_record = {}
+            self.blocked_request_count=0
+            self.blocked_token_count=0
 
     def schedule(self) -> SchedulerOutput:
         # NOTE(woosuk) on the scheduling algorithm:
@@ -478,6 +488,38 @@ class Scheduler(SchedulerInterface):
                     num_encoder_tokens=num_encoder_tokens,
                 )
 
+                if os.getenv("CUSTOM_SCHEDULE") == "1":
+                    local_release = False
+                    #if not self.release:
+                    if request.request_id in self.block_req_record:
+                        time_elapsed = time.time() - self.block_req_record[request.request_id][0]
+                        timeout = time_elapsed > 5
+                        #if timeout:
+                            #logger.info(f"========== timeout request {request.request_id}")
+                        local_release = timeout or self.release
+
+                    if not local_release and not self.release:
+                        if request.request_id not in self.block_req_record:
+                            #logger.info(f"========== skip request {request.request_id}")
+                            self.block_req_record[request.request_id] = [time.time(), num_new_tokens]
+                            self.blocked_token_count += num_new_tokens
+                            self.blocked_request_count += 1
+                        else:
+                            self.blocked_token_count = self.blocked_token_count - self.block_req_record[request.request_id][1] + num_new_tokens
+                            self.block_req_record[request.request_id][1] = num_new_tokens
+                            #logger.info(f"========== skip request update {request.request_id}")
+                        self.waiting.pop_request()
+                        skipped_waiting_requests.prepend_request(request)
+                        continue
+
+                    #if (self.release or local_release) and request.request_id in self.block_req_record:
+                    if local_release:
+                        _, old_num_new_tokens = self.block_req_record.pop(request.request_id)
+                        self.blocked_token_count -= old_num_new_tokens
+                        self.blocked_request_count -= 1
+                        if self.blocked_request_count == 0:
+                            self.blocked_token_count = 0
+
                 if new_blocks is None:
                     # The request cannot be scheduled.
                     break
@@ -576,6 +618,13 @@ class Scheduler(SchedulerInterface):
         )
         scheduled_requests = (scheduled_new_reqs + scheduled_running_reqs +
                               scheduled_resumed_reqs)
+        scheduled_new_reqs_id = None
+        scheduled_running_reqs_id = None
+        scheduled_resumed_reqs_id = None
+        if os.getenv("VLLM_MONITOR", "0")=="1":
+            scheduled_new_reqs_id = [req.request_id for req in scheduled_new_reqs]
+            scheduled_running_reqs_id = [req.request_id for req in scheduled_running_reqs]
+            scheduled_resumed_reqs_id = [req.request_id for req in scheduled_resumed_reqs]
         structured_output_request_ids, grammar_bitmask = (
             self.get_grammar_bitmask(scheduled_requests,
                                      scheduled_spec_decode_tokens))
@@ -596,6 +645,10 @@ class Scheduler(SchedulerInterface):
             get_freed_mm_hashes(),
             structured_output_request_ids=structured_output_request_ids,
             grammar_bitmask=grammar_bitmask,
+            scheduled_new_reqs_id = scheduled_new_reqs_id,
+            scheduled_running_reqs_id = scheduled_running_reqs_id,
+            scheduled_resumed_reqs_id = scheduled_resumed_reqs_id,
+            kv_cache_usage = self.kv_cache_manager.usage
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -1126,6 +1179,10 @@ class Scheduler(SchedulerInterface):
             if request is None:
                 # Invalid request ID.
                 continue
+            if os.getenv("CUSTOM_SCHEDULE") == "1" and req_id in self.block_req_record:
+                _, old_num_new_token = self.block_req_record.pop(req_id)
+                self.blocked_token_count -= old_num_new_token
+                self.blocked_request_count -= 1
 
             valid_requests.append(request)
             if request.status == RequestStatus.RUNNING:
@@ -1146,6 +1203,12 @@ class Scheduler(SchedulerInterface):
 
     def _free_request(self, request: Request) -> Optional[dict[str, Any]]:
         assert request.is_finished()
+
+        if os.getenv("CUSTOM_SCHEDULE") == "1" and request.request_id in self.block_req_record:
+            _, old_num_new_token = self.block_req_record.pop(request.request_id)
+            self.blocked_token_count -= old_num_new_token
+            self.blocked_request_count -= 1
+
 
         delay_free_blocks, kv_xfer_params = self._connector_finished(request)
         self.encoder_cache_manager.free(request)
@@ -1294,3 +1357,23 @@ class Scheduler(SchedulerInterface):
                     "but the request is already freed.", req_id)
             else:
                 self._free_blocks(self.requests[req_id])
+
+    def balance_gather(self, dp_group):
+        self.release = False
+        #self.enable_blocking = False
+        local_info = torch.tensor([self.blocked_token_count, len(self.running)], dtype=torch.int64, device="cpu")
+        all_infos = [torch.tensor([0, 0], dtype=torch.int64, device="cpu") for _ in range(self.vllm_config.parallel_config.data_parallel_size)]
+        dist.all_gather(
+            tensor_list=all_infos,
+            tensor=local_info,
+            group=dp_group
+        )
+        blocked_token_counts = [x[0].item() for x in all_infos]
+        has_running = [x[1].item() == 0 for x in all_infos]
+        #logger.info(f"===========has_running {has_running}")
+        total_blocked_tokens = sum(blocked_token_counts)
+        #self.enable_blocking = all(has_running)
+        self.release = (all(blocked_token_counts) and total_blocked_tokens > self.dp_limit) or any(has_running)# or total_blocked_tokens > self.dp_limit*2
+        logger.info(f"===========blocked_token_counts {blocked_token_counts} total_tokens {total_blocked_tokens} release {self.release}")
+        #logger.info(f"===========self.enable_blocking {self.enable_blocking}")
+        #logger.info(f"===========self.release {self.release}")

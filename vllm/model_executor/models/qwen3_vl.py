@@ -1297,6 +1297,9 @@ class Qwen3VLForConditionalGeneration(nn.Module, SupportsMultiModal,
             image_embeds = image_input["image_embeds"].type(self.visual.dtype)
         else:
             pixel_values = image_input["pixel_values"].type(self.visual.dtype)
+            if os.getenv("VLLM_MONITOR", "0")=="1":
+                torch.npu.synchronize()
+                _start_time = time.time()
             if self.use_data_parallel:
                 return run_dp_sharded_mrope_vision_model(self.visual,
                                                          pixel_values,
@@ -1305,6 +1308,10 @@ class Qwen3VLForConditionalGeneration(nn.Module, SupportsMultiModal,
             else:
                 image_embeds = self.visual(pixel_values,
                                            grid_thw=grid_thw_list)
+            if os.getenv("VLLM_MONITOR", "0")=="1":
+                torch.npu.synchronize()
+                _end_time = time.time()
+                logger.info(f"====================rank: {torch.distributed.get_rank()}, visual_input: {list(pixel_values.shape)}, visual_output: {list(image_embeds.shape)}, vit_forward: {_end_time - _start_time}")
 
         # Split concatenated embeddings for each image item.
         # Using prod on grid_thw_list instead of grid_thw.prod avoids CUDA sync

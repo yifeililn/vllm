@@ -11,7 +11,7 @@ import os
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Annotated, Any, Literal, Optional, TypeVar, Union
-
+import numpy as np
 import numpy.typing as npt
 import torch
 import torch.nn as nn
@@ -298,7 +298,7 @@ def video_to_pixel_values_internvl(
     frames_list = list[Image.Image]()
     for frame in video:
         pil_frame = dynamic_preprocess_internvl(
-            Image.fromarray(frame, mode="RGB"),
+            Image.fromarray(np.uint8(frame), mode="RGB"),
             target_ratios=target_ratios,
             image_size=input_size,
             use_thumbnail=use_thumbnail,
